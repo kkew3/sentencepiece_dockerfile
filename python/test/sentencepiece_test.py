@@ -19,6 +19,7 @@ from collections import defaultdict
 import copy
 import io
 import os
+import pathlib
 import pickle
 import re
 import sys
@@ -108,6 +109,68 @@ class TestSentencepieceProcessor(unittest.TestCase):
     for i in range(self.sp_.get_piece_size()):
       piece = self.sp_.id_to_piece(i)
       self.assertEqual(i, self.sp_.piece_to_id(piece))
+
+  def test_load_path_like(self):
+    model_file = pathlib.Path(HERE) / 'botchan_en_unigram_1000.model'
+    expected = self.sp_.encode('Hello world.')
+
+    sp = spm.SentencePieceProcessor(model_file=model_file)
+    self.assertEqual(expected, sp.encode('Hello world.'))
+    sp = spm.SentencePieceProcessor.from_file(model_file)
+    self.assertEqual(expected, sp.encode('Hello world.'))
+    sp = spm.SentencePieceProcessor()
+    self.assertTrue(sp.Load(model_file=model_file))
+    self.assertTrue(sp.LoadFromFile(model_file))
+    self.assertEqual(expected, sp.encode('Hello world.'))
+
+  def test_load_bytes_like(self):
+    proto = self.sp_.serialized_model_proto()
+    expected = self.sp_.encode('Hello world.')
+
+    for model_proto in (bytearray(proto), memoryview(proto)):
+      sp = spm.SentencePieceProcessor(model_proto=model_proto)
+      self.assertEqual(expected, sp.encode('Hello world.'))
+      sp = spm.SentencePieceProcessor.from_proto(model_proto)
+      self.assertEqual(expected, sp.encode('Hello world.'))
+      sp = spm.SentencePieceProcessor()
+      self.assertTrue(sp.Load(model_proto=model_proto))
+      self.assertTrue(sp.LoadFromSerializedProto(model_proto))
+      self.assertEqual(expected, sp.encode('Hello world.'))
+
+  def test_tuple_is_a_batch(self):
+    texts = ['Hello world.', 'This is a test']
+    for method in ('encode', 'encode_as_pieces', 'encode_as_ids'):
+      self.assertEqual(
+          getattr(self.sp_, method)(texts), getattr(self.sp_, method)(tuple(texts)))
+    self.assertEqual(
+        self.sp_.encode(texts, out_type=str, add_bos=True),
+        self.sp_.encode(tuple(texts), out_type=str, add_bos=True))
+    self.assertEqual(
+        self.sp_.nbest_encode(texts, nbest_size=2),
+        self.sp_.nbest_encode(tuple(texts), nbest_size=2))
+    self.assertEqual(
+        self.sp_.encode(['Hello'.encode()], out_type='offset_mapping'),
+        self.sp_.encode(('Hello'.encode(),), out_type='offset_mapping'))
+    normalizer = spm.SentencePieceNormalizer(
+        model_proto=self.sp_.serialized_model_proto())
+    self.assertEqual(
+        normalizer.normalize(['a  b', ' c']), normalizer.normalize(('a  b', ' c')))
+    self.assertEqual(
+        self.sp_.normalize(['a  b', ' c']), self.sp_.normalize(('a  b', ' c')))
+
+  def test_normalizer_and_flatbuffer_bytes_like(self):
+    proto = self.sp_.serialized_model_proto()
+    expected = spm.SentencePieceNormalizer(model_proto=proto).normalize(' a  b ')
+
+    for model_proto in (bytearray(proto), memoryview(proto)):
+      normalizer = spm.SentencePieceNormalizer(model_proto=model_proto)
+      self.assertEqual(expected, normalizer.normalize(' a  b '))
+      self.assertEqual(
+          spm.ConvertToFlatbuffer(model_proto=proto),
+          spm.ConvertToFlatbuffer(model_proto=model_proto))
+      self.assertEqual(
+          spm.ConvertToFlatbuffer(serialized_model_proto=proto),
+          spm.ConvertToFlatbuffer(serialized_model_proto=model_proto))
 
   def test_decode_invalid_ids(self):
     # kOutOfRange should map to IndexError
@@ -524,6 +587,26 @@ class TestSentencepieceProcessor(unittest.TestCase):
 
       s = 'hello\tworld\r\nthis\tis a \b pen'
       self.assertEqual(s, sp.decode(sp.encode(s)))
+
+  def test_train_kwargs_tuple_iterables(self):
+    # Regression test for #1378: tuples passed as list options (e.g.
+    # user_defined_symbols) must be encoded the same way as lists.
+    # Previously str(tuple) produced "('<s>', '</s>')" and the trainer
+    # silently split it into garbage symbol names.
+    with tempfile.TemporaryDirectory() as tmp_dir:
+      model_prefix = os.path.join(tmp_dir, 'm')
+      spm.SentencePieceTrainer.train(
+          input=[os.path.join(data_dir, 'botchan.txt')],
+          model_prefix=model_prefix,
+          vocab_size=1002,
+          user_defined_symbols=('<s>', '</s>'),
+      )
+      sp = spm.SentencePieceProcessor()
+      sp.Load(f'{model_prefix}.model')
+      self.assertNotEqual(sp.piece_to_id('<s>'), sp.unk_id())
+      self.assertNotEqual(sp.piece_to_id('</s>'), sp.unk_id())
+      self.assertEqual(sp.encode('<s> </s>', out_type=str),
+                         ['▁', '<s>', '▁', '</s>'])
 
   def test_serialized_proto(self):
     text = 'I saw a girl with a telescope.'
@@ -1832,6 +1915,17 @@ class TestSentencepieceProcessor(unittest.TestCase):
       self.assertEqual('BBB', sp.normalize('ABA'))
     finally:
       os.unlink(tsv_path)
+
+  def test_normalizer_path_like(self):
+    model_file = pathlib.Path(HERE) / 'botchan_en_unigram_1000.model'
+    sp = spm.SentencePieceNormalizer(model_file=model_file)
+    self.assertEqual('▁hello▁world', sp.normalize('  hello  world  '))
+
+    with tempfile.TemporaryDirectory() as tmp:
+      tsv_path = pathlib.Path(tmp) / 'rules.tsv'
+      tsv_path.write_text('0041\t0042\n')
+      sp = spm.SentencePieceNormalizer(rule_tsv=tsv_path)
+      self.assertEqual('▁BBB', sp.normalize('AAA'))
 
   def test_normalizer_model_proto(self):
     model_path = os.path.join(HERE, 'botchan_en_unigram_1000.model')
